@@ -29,9 +29,9 @@ use crate::util::secp::key::SecretKey;
 use crate::util::{from_hex, static_secp_instance, to_base64, Mutex};
 
 use grin_api::ApiBody;
-use grin_p2p::tor::config::BOOTSTRAP_TIMEOUT_SECS;
-use grin_p2p::tor::ov3::OnionV3Address;
-use grin_p2p::tor::{
+use grin_tor::config::TorConfig;
+use grin_tor::ov3::OnionV3Address;
+use grin_tor::{
 	onion_service_status, start_onion_service_cancellable, stop_onion_service, ServiceStatus,
 };
 use grin_wallet_api::JsonId;
@@ -52,7 +52,8 @@ use serde::{Deserialize, Serialize};
 use serde_json;
 use std::collections::HashMap;
 use std::convert::TryFrom;
-use std::io::Cursor;
+use std::fs;
+use std::io::{self, Cursor};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -189,8 +190,8 @@ where
 	res.and(shutdown.map(|_| ()))
 }
 
-/// Listener version, providing same API but listening for requests on a
-/// port and wrapping the calls
+/// Listen for foreign API requests
+/// Handle Ctrl+C when no stop receiver is provided
 #[allow(clippy::too_many_arguments)]
 pub fn foreign_listener<L, C, K>(
 	wallet: grin_wallet_libwallet::WalletHandle<'static, L, C, K>,
@@ -201,7 +202,7 @@ pub fn foreign_listener<L, C, K>(
 	addr: &str,
 	tls_config: Option<TLSConfig>,
 	test_mode: bool,
-	stop_rx: tokio::sync::watch::Receiver<bool>,
+	stop_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(), Error>
 where
 	L: WalletLCProvider<'static, C, K> + 'static,
@@ -209,13 +210,13 @@ where
 	K: Keychain + 'static,
 {
 	loop {
-		if *stop_rx.borrow() {
+		if stop_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
 			return Ok(());
 		}
 		let (restart_tx, restart_rx) = std::sync::mpsc::channel::<()>();
 
 		// Check if wallet has been opened first
-		let (sec_key, onion_address) = {
+		let (sec_key, onion_address, wallet_dir) = {
 			let mask = keychain_mask.lock();
 			let mut w_lock = wallet.lock();
 			let lc = w_lock.lc_provider()?;
@@ -227,7 +228,7 @@ where
 					.map_err(|e| Error::TorConfig(format!("{:?}", e)))?;
 			let onion_address = OnionV3Address::from_private(&sec_key.0)
 				.map_err(|e| Error::TorConfig(format!("{:?}", e)))?;
-			(sec_key, onion_address)
+			(sec_key, onion_address, lc.get_top_level_directory())
 		};
 
 		let sp_address = SlatepackAddress::try_from(onion_address.clone())?;
@@ -269,18 +270,21 @@ where
 			stop_tx.clone(),
 			Some(restart_rx),
 			finished_rx,
-			Some(stop_rx.clone()),
+			stop_rx.clone(),
 		);
 
-		let deadline = Instant::now()
-			+ Duration::from_secs(
-				tor_config
-					.bootstrap_timeout_secs
-					.filter(|secs| *secs > 0)
-					.unwrap_or(BOOTSTRAP_TIMEOUT_SECS),
-			);
 		let tor_started = if tor_config.use_tor_listener {
-			match start_onion_service_cancellable(sec_key, addr, &tor_config, stop_tx.closed()) {
+			let started = (|| {
+				if !tor_config.use_integrated() {
+					let dir = wallet_dir?;
+					let onion = onion_address.to_string();
+					check_onion_auth(&dir, &tor_config.data_dir(), &onion)
+						.map_err(|e| Error::TorConfig(e.to_string()))?;
+				}
+				start_onion_service_cancellable(sec_key, addr, &tor_config, stop_tx.closed())
+					.map_err(Error::from)
+			})();
+			match started {
 				Ok(true) => {
 					warn!(
 						"Starting Tor Hidden Service for API listener at address {}, binding to {}",
@@ -303,15 +307,11 @@ where
 
 		let startup = if tor_started {
 			loop {
-				if shutdown.is_finished() {
+				if shutdown.is_finished() || api_thread.is_finished() {
 					break Ok(());
 				}
-				match listener_ready(onion_service_status(onion_address.to_string()), deadline) {
-					Ok(false) => thread::sleep(
-						deadline
-							.saturating_duration_since(Instant::now())
-							.min(Duration::from_millis(500)),
-					),
+				match listener_ready(onion_service_status(onion_address.to_string())) {
+					Ok(false) => thread::sleep(Duration::from_millis(500)),
 					Ok(true) => {
 						let qr_string = match QrCode::new(sp_address.to_string()) {
 							Ok(qr) => qr.to_string(false, 3),
@@ -323,6 +323,7 @@ where
 					Err(e) => {
 						warn!("Unable to start TOR listener");
 						error!("Tor Error: {}", e);
+						warn!("Listener is available on {}", addr);
 						break Err(e);
 					}
 				}
@@ -349,7 +350,7 @@ where
 			}
 			thread::sleep(Duration::from_millis(500));
 		};
-		if startup.is_err() || retry {
+		if retry {
 			apis.stop();
 		}
 
@@ -374,18 +375,46 @@ where
 		if restart?? || retry {
 			continue;
 		}
-		startup?;
 		return Ok(());
 	}
 }
 
-fn listener_ready(status: ServiceStatus, deadline: Instant) -> Result<bool, Error> {
-	if Instant::now() >= deadline {
-		return Err(Error::GenericError("Tor listener startup timed out".into()));
+fn check_onion_auth(wallet_dir: &str, tor_dir: &Path, onion: &str) -> io::Result<()> {
+	let auth_dir = format!("onion_service_addresses/{onion}/authorized_clients");
+	let old = Path::new(wallet_dir).join("tor/listener").join(&auth_dir);
+	let new = tor_dir.join("listener").join(onion).join(auth_dir);
+	if has_auth(&old)? && !has_auth(&new)? {
+		return Err(io::Error::other(format!(
+			"Set up Tor client authorization in {} before starting the onion listener",
+			new.display()
+		)));
 	}
+	Ok(())
+}
+
+fn has_auth(dir: &Path) -> io::Result<bool> {
+	let entries = match fs::read_dir(dir) {
+		Ok(entries) => entries,
+		Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+		Err(e) => return Err(e),
+	};
+	for entry in entries {
+		let entry = entry?;
+		if entry.file_name().to_string_lossy().ends_with(".auth") {
+			let metadata = fs::metadata(entry.path())?;
+			if metadata.is_file() && metadata.len() > 0 {
+				return Ok(true);
+			}
+		}
+	}
+	Ok(false)
+}
+
+fn listener_ready(status: ServiceStatus) -> Result<bool, Error> {
 	match status {
 		ServiceStatus::Running | ServiceStatus::Bootstrapped | ServiceStatus::Degraded => Ok(true),
 		ServiceStatus::Errored(e) => Err(Error::from(e)),
+		ServiceStatus::Stopped => Err(Error::GenericError("Tor listener stopped".into())),
 		_ => Ok(false),
 	}
 }
@@ -414,6 +443,7 @@ fn api_shutdown(
 			.build()
 			.map_err(|e| Error::GenericError(format!("API shutdown runtime failed: {}", e)))
 			.map(|runtime| {
+				let handle_ctrl_c = stop_rx.is_none();
 				runtime.block_on(async {
 					tokio::select! {
 						biased;
@@ -430,7 +460,7 @@ fn api_shutdown(
 								warn!("Unable to handle Ctrl+C: {}", e);
 								std::future::pending::<()>().await;
 							}
-						} => false,
+						}, if handle_ctrl_c => false,
 						restart = async {
 							match restart_rx.as_ref() {
 								Some(rx) => loop {
@@ -1001,12 +1031,38 @@ mod tests {
 	use uuid::Uuid;
 
 	#[test]
+	fn onion_auth() {
+		let dir = std::env::temp_dir().join(format!("grin-wallet-auth-{}", Uuid::new_v4()));
+		let old = dir.join("tor/listener/onion_service_addresses/onion/authorized_clients");
+		let new = dir
+			.join("new")
+			.join("listener")
+			.join("onion")
+			.join("onion_service_addresses/onion/authorized_clients");
+		let check = || check_onion_auth(dir.to_str().unwrap(), &dir.join("new"), "onion");
+		check().unwrap();
+
+		fs::create_dir_all(&old).unwrap();
+		fs::write(old.join("client.auth"), b"authorization").unwrap();
+		let error = check().unwrap_err();
+		assert!(error.to_string().contains(new.to_str().unwrap()));
+		assert!(!new.exists());
+
+		fs::create_dir_all(&new).unwrap();
+		fs::write(new.join("client.auth"), []).unwrap();
+		assert!(check().is_err());
+		fs::write(new.join("client.auth"), b"new authorization").unwrap();
+		check().unwrap();
+		fs::remove_dir_all(dir).unwrap();
+	}
+
+	#[test]
 	fn listener_ready() {
-		let deadline = Instant::now() + Duration::from_secs(60);
-		assert!(!super::listener_ready(ServiceStatus::Stopped, deadline).unwrap());
-		assert!(super::listener_ready(ServiceStatus::Running, deadline).unwrap());
-		assert!(super::listener_ready(ServiceStatus::Degraded, deadline).unwrap());
-		assert!(super::listener_ready(ServiceStatus::Recovering, Instant::now()).is_err());
+		assert!(!super::listener_ready(ServiceStatus::Starting).unwrap());
+		assert!(!super::listener_ready(ServiceStatus::Recovering).unwrap());
+		assert!(super::listener_ready(ServiceStatus::Running).unwrap());
+		assert!(super::listener_ready(ServiceStatus::Degraded).unwrap());
+		assert!(super::listener_ready(ServiceStatus::Stopped).is_err());
 	}
 
 	#[test]
@@ -1014,7 +1070,7 @@ mod tests {
 		use ServiceStatus::*;
 		let mut now = Instant::now();
 		let mut retry_at = None;
-		let failed = || Errored(grin_p2p::tor::Error::Generic("stopped".into()));
+		let failed = || Errored(grin_tor::Error::Generic("stopped".into()));
 		assert!(!listener_retry(failed(), &mut retry_at, now));
 		now += Duration::from_secs(9);
 		assert!(!listener_retry(failed(), &mut retry_at, now));

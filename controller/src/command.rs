@@ -35,7 +35,7 @@ use crate::util::secp::key::SecretKey;
 use crate::util::secp::pedersen::Commitment;
 use crate::util::{Mutex, ToHex, ZeroingString};
 use crate::{controller, display};
-use grin_p2p::tor::ov3::OnionV3Address;
+use grin_tor::ov3::OnionV3Address;
 
 use qr_code::QrCode;
 use serde_json as json;
@@ -243,6 +243,7 @@ where
 		return Err(Error::ListenerError);
 	}
 	let (stop, stop_rx) = tokio::sync::watch::channel(false);
+	let stop_rx = background.is_some().then_some(stop_rx);
 	let wallet_inst = owner_api.wallet_inst.clone();
 	let config_path = owner_api.config_path();
 	let g_args = g_args.clone();

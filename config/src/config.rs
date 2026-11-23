@@ -432,7 +432,10 @@ impl GlobalWalletConfig {
 
 	/// Return the configured Tor settings or defaults
 	pub fn tor_config(&self) -> TorWalletConfig {
-		self.members.tor.clone().unwrap_or_default()
+		self.members.tor.clone().unwrap_or_else(|| TorWalletConfig {
+			send_config_dir: self.members.wallet.data_file_dir.clone(),
+			..TorWalletConfig::default()
+		})
 	}
 
 	/// Requires the path to a config file
@@ -729,7 +732,7 @@ impl GlobalWalletConfig {
 mod tests {
 	use super::*;
 	use crate::core::global::ChainTypes;
-	use grin_p2p::tor::config::TorBridgeConfig;
+	use grin_tor::config::TorBridgeConfig;
 	use std::sync::{Arc, Barrier};
 	use std::thread;
 	use tempfile::tempdir;
@@ -860,7 +863,7 @@ mod tests {
 		config.members.wallet.data_file_dir = "legacy-wallet-data".into();
 		config.members.tor = None;
 
-		assert_eq!(config.tor_config(), TorWalletConfig::default());
+		assert_eq!(config.tor_config().send_config_dir, "legacy-wallet-data");
 	}
 
 	#[test]
