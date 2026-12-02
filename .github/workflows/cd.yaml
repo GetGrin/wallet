@@ -272,7 +272,7 @@ jobs:
   macos-release-arm64:
     needs: version
     name: macOS Release - arm64
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Install Rust target
         run: rustup target add aarch64-apple-darwin
