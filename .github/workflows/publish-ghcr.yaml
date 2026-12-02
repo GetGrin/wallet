@@ -137,7 +137,7 @@ jobs:
               fi
               ;;
             refs/heads/master) version=latest ;;
-            refs/heads/staging) version=staging ;;
+            refs/heads/grim) version=staging ;;
             *)
               slug=$(printf '%s' "$GITHUB_REF_NAME" | LC_ALL=C tr -c 'a-zA-Z0-9_.-' '-')
               ref_hash=$(printf '%s' "$GITHUB_REF_NAME" | sha256sum)
