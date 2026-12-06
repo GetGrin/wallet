@@ -3,7 +3,7 @@ on:
   pull_request:
   workflow_call:
   push:
-    branches-ignore: [master, staging]
+    branches-ignore: [master, staging, grim]
 
 jobs:
   clippy:
